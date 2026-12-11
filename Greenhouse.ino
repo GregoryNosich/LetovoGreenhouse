@@ -10,6 +10,7 @@
 #include <atomic>
 #include <time.h>
 #include "config.h"
+#include "WifiConnection.h"
 #include "TelemetryBuffer.h"
 #include "TelemetryJson.h"
 #include "MeasurementStore.h"
@@ -19,6 +20,7 @@ static_assert(MEASUREMENT_INTERVAL_MS > MAX_AWAKE_MS + SHUTDOWN_TIMEOUT_MS,
               "Measurement interval must exceed the wake window");
 
 Adafruit_SHT31 sensor;
+WifiConnection wifi(WIFI_NETWORKS);
 TelemetryBuffer<BUFFER_SIZE> measurements;
 MeasurementStore<BUFFER_SIZE> storage;
 WakeCycle cycle(MEASUREMENT_INTERVAL_MS, MAX_AWAKE_MS);
@@ -34,8 +36,7 @@ bool restartRequested = false, offlineQueued = false;
 bool timeTrusted = false, ntpStarted = false, rssiPrepared = false;
 bool queueDirty = false, storageFailed = false;
 uint32_t shutdownDeadline = 0;
-uint32_t nextWifiAttempt = 0, nextMqttAttempt = 0;
-uint32_t wifiRetry = 1000, mqttRetry = 1000;
+uint32_t nextMqttAttempt = 0, mqttRetry = 1000;
 uint32_t lastPublish = 0;
 
 bool due(uint32_t now, uint32_t deadline) {
@@ -142,32 +143,26 @@ void setupMqtt() {
 void maintainConnections() {
   const uint32_t now = millis();
   static bool wifiWasConnected = false;
+  wifi.run(timeTrusted);
   bool wifiConnected = WiFi.status() == WL_CONNECTED;
 
   if (wifiConnected != wifiWasConnected) {
     Serial.println(wifiConnected ? "Wi-Fi connected" : "Wi-Fi disconnected");
-    if (wifiConnected) Serial.println(WiFi.localIP());
+    if (wifiConnected) {
+      Serial.printf("Network: %s | signal=%d dBm\n", WiFi.SSID().c_str(), WiFi.RSSI());
+      Serial.println(WiFi.localIP());
+    }
     wifiWasConnected = wifiConnected;
   }
   if (mqttDisconnected.exchange(false)) {
     mqttConnecting = false;
     scheduleRetry(nextMqttAttempt, mqttRetry);
   }
-  if (!wifiConnected) {
-    if (due(now, nextWifiAttempt)) {
-      Serial.println("Connecting Wi-Fi...");
-      WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-      scheduleRetry(nextWifiAttempt, wifiRetry);
-    }
-    return;
-  }
+  if (!wifiConnected) return;
   if (!ntpStarted) {
     configTime(0, 0, NTP_SERVER, "time.google.com");
     ntpStarted = true;
   }
-  wifiRetry = 1000;
-  nextWifiAttempt = now;
-
   if (!mqtt || !timeTrusted) return;
   if (mqttConnected.load()) {
     mqttRetry = 1000;
@@ -354,8 +349,11 @@ void setup() {
   setupMqtt();
 
   WiFi.persistent(false);
-  WiFi.mode(WIFI_STA);
+  if (!WiFi.STA.begin()) Serial.println("Wi-Fi initialization failed");
   WiFi.setAutoReconnect(false);
+  WiFi.onEvent([](WiFiEvent_t, WiFiEventInfo_t info) {
+    Serial.printf("Wi-Fi disconnect reason: %u\n", info.wifi_sta_disconnected.reason);
+  }, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
   sntp_set_time_sync_notification_cb([](struct timeval *) { ntpUpdated = true; });
   enableLoopWDT();
   Serial.println("Send r in Serial Monitor for a graceful restart");
