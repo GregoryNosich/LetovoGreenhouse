@@ -1,0 +1,7 @@
+config.h
+.tools/
+.build/
+server/private/
+server/*.log
+server/*.sqlite3*
+__pycache__/
